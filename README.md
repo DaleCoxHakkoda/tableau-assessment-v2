@@ -573,6 +573,24 @@ Upper-casing matches Snowflake identifier folding. SQL Server and Oracle sources
 case-insensitive by default, so this works for them too; for case-sensitive Postgres or
 Databricks identifiers, adjust `table_key()` in `build_report_inventory.py`.
 
+## When step 03 fails part-way
+
+Step 03 reads the Metadata API a page at a time (20 workbooks by default). A page that
+fails, or comes back truncated because very large workbooks exceed the API's node limit,
+is retried with half as many workbooks, down to one at a time, and the page size grows
+back after 5 good pages. A truncated page is never kept. Only a workbook that fails even
+on its own stops the section, and then step 03 exits 1.
+
+If that happens and the site has a complete lineage file from an earlier run, step 03
+keeps that file (a failed pull never overwrites a complete one) and saves the failed
+attempt as `report-lineage-raw.failed.json`; step 10 then builds from the last complete
+pull. With no complete earlier file, step 10 still runs but marks the site `INCOMPLETE`: it is left out of the
+totals (like a site below Site Administrator), its workbooks count as not assessed, and
+the rollup lists it under `coverage, sites_to_rerun`. The runner's summary shows
+`INCOMPLETE, rerun 03 + 10` next to it. Rerun with
+`python scripts/run_sites.py --site <site> --steps 03,10,11` once the cause is fixed
+(the `workbooks: FAILED` line in `run.log` names it).
+
 ## Port backlog
 
 The Sigma skill's Ruby scripts were ported only where they add something here:

@@ -32,6 +32,7 @@ otherwise it is reported as skipped.
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 from datetime import datetime
@@ -56,6 +57,27 @@ STEPS = {
 }
 INVENTORY_STEPS = ["00", "02", "02b", "03", "03b", "10"]
 MIGRATION_STEPS = ["04", "05", "11", "12"]
+
+
+def run_step(cmd, logf, step):
+    """Run one step, showing its output live (on the console and in run.log) as it is
+    written, rather than all at once when the step ends. Returns (exit code, all output)."""
+    logf.write(f"--- {step} start\n")
+    logf.flush()
+    lines = []
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            encoding="utf-8", errors="replace", bufsize=1,
+                            env={**os.environ, "PYTHONUNBUFFERED": "1"})
+    for line in proc.stdout:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+        logf.write(line)
+        logf.flush()
+        lines.append(line)
+    proc.wait()
+    logf.write(f"--- {step} exit {proc.returncode}\n")
+    logf.flush()
+    return proc.returncode, "".join(lines)
 
 
 def site_role(out):
@@ -164,19 +186,16 @@ def main():
                 if step == "05" and args.allow_no_node:
                     cmd += ["--allow-no-node"]
                 print(f"-- {step} {STEPS[step]}", flush=True)
-                proc = subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace")
-                sys.stdout.write(proc.stdout)
-                sys.stderr.write(proc.stderr)
-                logf.write(f"--- {step} exit {proc.returncode}\n{proc.stdout}{proc.stderr}")
-                results[step] = "ok" if proc.returncode == 0 else f"exit {proc.returncode}"
-                signin_failed = "/auth/signin -> HTTP" in proc.stderr or "[FAIL] sign-in" in proc.stdout
+                returncode, output = run_step(cmd, logf, step)
+                results[step] = "ok" if returncode == 0 else f"exit {returncode}"
+                signin_failed = "/auth/signin -> HTTP" in output or "[FAIL] sign-in" in output
                 if signin_failed:
                     streak += 1
                     print("   sign-in failed; skipping the rest of this site", flush=True)
                     break
-                if "Signing in" in proc.stderr or step == "00":
+                if "Signing in" in output or step == "00":
                     streak = 0
-                if proc.returncode and step == "00":
+                if returncode and step == "00":
                     print("   step 00 failed; skipping the rest of this site", flush=True)
                     break
         summary[folder] = results
@@ -190,7 +209,12 @@ def main():
                 r = json.loads(cj.read_text()).get("site_role") or ""
                 if r:
                     full = r.startswith(("SiteAdministrator", "ServerAdministrator"))
-                    role = f"[{r}{'' if full else ': PARTIAL'}]"
+                    flag = "" if full else ": PARTIAL"
+                    raw = REPO_ROOT / "output" / folder / "report-lineage-raw.json"
+                    if full and raw.exists() and "workbooks" in (
+                            json.loads(raw.read_text(encoding="utf-8")).get("errors") or {}):
+                        flag = ": INCOMPLETE, rerun 03 + 10"
+                    role = f"[{r}{flag}]"
             except ValueError:
                 pass
         print(f"  {folder:<24} {role:<34} " + "  ".join(f"{k}:{v}" for k, v in results.items()))

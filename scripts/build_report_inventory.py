@@ -1191,7 +1191,7 @@ def site_access(root):
         if signin == "failed":
             level = "NO ACCESS"
         elif role.startswith(("SiteAdministrator", "ServerAdministrator")):
-            level = "FULL"
+            level = "INCOMPLETE" if lineage_failed(p.parent) else "FULL"
         elif role:
             level = "PARTIAL"
         else:
@@ -1202,14 +1202,34 @@ def site_access(root):
     return out
 
 
+_lineage_cache = {}
+
+
+def lineage_failed(site_dir):
+    """True when the site's last step 03 run failed in its workbooks section: its inventory
+    is then built from part of the site, so the site is kept out of the totals."""
+    raw = site_dir / "report-lineage-raw.json"
+    if not raw.exists():
+        return False
+    key = (str(raw), raw.stat().st_mtime)
+    if key not in _lineage_cache:
+        try:
+            errors = json.loads(raw.read_text(encoding="utf-8")).get("errors") or {}
+        except ValueError:
+            errors = {"workbooks": "unreadable"}
+        _lineage_cache[key] = "workbooks" in errors
+    return _lineage_cache[key]
+
+
 def coverage_rows(access, in_total, excluded):
     """(metric, value, rollup, description) rows describing how much of the estate is assessed."""
     known = dict(access)
     full = [s for s, a in known.items() if a["access"] == "FULL"]
     partial = [s for s, a in known.items() if a["access"] == "PARTIAL"]
     none = [s for s, a in known.items() if a["access"] == "NO ACCESS"]
+    incomplete = [s for s, a in known.items() if a["access"] == "INCOMPLETE"]
     assessed = sum(known[s]["site_workbooks"] or 0 for s in in_total if s in known)
-    not_assessed = sum(known[s]["site_workbooks"] or 0 for s in partial)
+    not_assessed = sum(known[s]["site_workbooks"] or 0 for s in partial + incomplete)
     total = assessed + not_assessed
     pending = sorted(set(partial) | set(none))
     checked = max((a["checked_at"] or "" for a in known.values()), default="")[:10]
@@ -1217,14 +1237,20 @@ def coverage_rows(access, in_total, excluded):
         ("sites_full_access", len(full), "count", "Site/Server Administrator: complete inventory"),
         ("sites_partial_access", len(partial), "count", "lower role: inventory left out of the totals"),
         ("sites_no_access", len(none), "count", "sign-in refused"),
+        ("sites_lineage_incomplete", len(incomplete), "count",
+         "Site Administrator, but step 03 failed part-way: inventory left out of the totals"),
         ("workbooks_assessed", assessed, "sum", "workbooks on sites in the totals (Metadata API count)"),
         ("workbooks_not_assessed", not_assessed, "sum",
-         "at least this many workbooks on PARTIAL sites, pending Site Administrator access"),
+         "at least this many workbooks on PARTIAL sites (pending Site Administrator access) "
+         "or INCOMPLETE sites (rerun steps 03 and 10)"),
         ("coverage_pct", round(100 * assessed / total, 1) if total else "", "assessed / (assessed + not assessed)",
          "share of known workbooks covered; sites with no access are not counted"),
         ("sites_pending_access", ", ".join(f"{s} ({known[s]['role'] or known[s]['access']})" for s in pending),
          "list", "grant Site Administrator to complete the assessment"),
-        ("sites_excluded_from_totals", ", ".join(excluded), "list", "ran step 10 but below Site Administrator"),
+        ("sites_to_rerun", ", ".join(sorted(incomplete)), "list",
+         "workbook lineage failed part-way (see run.log): rerun steps 03 and 10 for these sites"),
+        ("sites_excluded_from_totals", ", ".join(excluded), "list",
+         "ran step 10 but below Site Administrator, or with incomplete lineage"),
         ("access_checked_at", checked, "latest", "most recent step 00 check across sites"),
     ]
 

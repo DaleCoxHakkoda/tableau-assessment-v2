@@ -114,24 +114,59 @@ def primary(name, query):
 FALLBACKS = {"custom_sql": lambda q: q.replace(PLACEHOLDER, "")}
 
 
+def _msg(err):
+    ext = err.get("extensions") or {}
+    return f"{ext.get('code') or ''} {ext.get('classification') or ''} {err.get('message') or ''}".lower()
+
+
+def _is_schema_error(errs):
+    """A query the server rejects outright (unknown field, bad syntax): smaller pages won't help."""
+    return any(k in _msg(e) for e in errs for k in ("validation", "fieldundefined", "syntax", "invalidsyntax"))
+
+
+def _is_truncated(errs):
+    """The Metadata API caps how much one query may return (the node limit) and may then
+    answer with partial data plus an error. Such a page is incomplete, not usable."""
+    return any(k in _msg(e) for e in errs for k in ("node limit", "node_limit", "partial results"))
+
+
 def fetch_section(client, name, query, page_size):
     """Page through one connection. Returns (nodes, errors, warnings).
 
-    A response with errors and no data (e.g. a schema validation error) stops the
-    section. A response with data AND errors (partial results) keeps the data and
-    records the errors as warnings.
+    A page that fails, or comes back truncated by the node limit (large workbooks), is
+    retried with half as many nodes, down to 1; the page size grows back after 5 good
+    pages. Only a page that still fails at size 1 stops the section. A schema error stops
+    it at once (the caller retries with the fallback query). Other errors returned
+    alongside complete data are kept as warnings.
     """
     nodes, after, warnings, pages = [], None, [], 0
+    size, good = page_size, 0
     while True:
-        resp = client.graphql(query, {"first": page_size, "after": after})
+        try:
+            resp = client.graphql(query, {"first": size, "after": after})
+        except TableauError as e:
+            resp = {"errors": [{"message": str(e)}]}
         data = resp.get("data")
         conn = next(iter(data.values()), None) if data else None
-        if resp.get("errors") and not conn:
-            return nodes, resp["errors"], warnings
-        if resp.get("errors"):
-            warnings.extend(resp["errors"])
+        errs = resp.get("errors") or []
+        failed = (errs and not conn) or _is_truncated(errs)
+        if failed:
+            if _is_schema_error(errs) or size == 1:
+                if size == 1 and not _is_schema_error(errs):
+                    log(f"  {name}: a single item fails after {len(nodes)} fetched; stopping this section")
+                return nodes, errs, warnings
+            size = max(1, size // 2)
+            good = 0
+            log(f"  {name}: page failed after {len(nodes)} ({_msg(errs[0]).strip()[:120]}); "
+                f"retrying with {size} per page")
+            continue
+        if errs:
+            warnings.extend(errs)
         nodes.extend(conn.get("nodes") or [])
         pages += 1
+        good += 1
+        if size < page_size and good >= 5:
+            size, good = min(page_size, size * 2), 0
         page = conn.get("pageInfo") or {}
         more = page.get("hasNextPage")
         if pages % 10 == 0 or not more:
@@ -139,6 +174,18 @@ def fetch_section(client, name, query, page_size):
         if not more:
             return nodes, None, warnings
         after = page.get("endCursor")
+
+
+def previous_lineage_complete(path):
+    """fetched_at of an existing lineage file whose workbooks section succeeded, else ''."""
+    if not path.exists():
+        return ""
+    try:
+        prev = json.loads(path.read_text(encoding="utf-8"))
+    except ValueError:
+        return ""
+    ok = "workbooks" not in (prev.get("errors") or {}) and prev.get("workbooks")
+    return (prev.get("fetched_at") or "unknown date") if ok else ""
 
 
 def redacted(nodes):
@@ -185,6 +232,15 @@ def main():
 
     out["site"] = site or "default"
     path = out_dir / "report-lineage-raw.json"
+    if "workbooks" in out["errors"] and previous_lineage_complete(path):
+        # Never replace a complete lineage file with a failed one: step 10 keeps building
+        # from the last complete pull, and the failed attempt is kept beside it to inspect.
+        failed = out_dir / "report-lineage-raw.failed.json"
+        failed.write_text(json.dumps(out, indent=2))
+        log(f"Workbooks section failed: kept the previous complete {path.name} "
+            f"(fetched {previous_lineage_complete(path)}) and wrote this attempt to {failed.name}")
+        log("ERROR: the workbooks section failed. Fix the error above and rerun steps 03 and 10.")
+        sys.exit(1)
     path.write_text(json.dumps(out, indent=2))
     log(f"Wrote {path}")
     if out["errors"]:
