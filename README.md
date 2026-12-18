@@ -111,7 +111,11 @@ python scripts/run_sites.py --all --with-migration
 ```
 
 The runner always runs steps in pipeline order. `--with-migration` adds 04, 05, 11 and 12
-to whatever `--steps` lists. It skips those four on any site where the PAT user is not Site
+to whatever `--steps` lists. Step 03b is added whenever 03 runs: 03 rewrites the lineage and
+03b fills in the sources it leaves unknown, so 03 alone leaves reports with
+`no-source-info`. After the sites, the runner runs three cross-site scripts that read files
+only (no sign-in): `org_rollup.py` (when the owner map exists), `usage_trend.py` and
+`archive_rollups.py`. It skips those four on any site where the PAT user is not Site
 Administrator (the role step 00 records): Tableau then refuses most workbook downloads
 (HTTP 403, code 403019), and the site is outside the totals anyway. The summary shows
 `skip(role)`; `--include-partial` runs them regardless. The first step 04 run downloads every workbook (no extract
@@ -122,6 +126,7 @@ Single site, step by step:
 ```bash
 python scripts/check_connectivity.py     --site finance   # 00
 python scripts/fetch_view_usage.py       --site finance   # 02 (adds a usage snapshot)
+python scripts/fetch_subscriptions.py    --site finance   # 02c (emailed reports)
 python scripts/fetch_report_lineage.py   --site finance   # 03
 python scripts/fetch_workbook_connections.py --site finance   # 03b
 python scripts/build_report_inventory.py --site finance   # 10 (safe to re-run)
@@ -145,6 +150,7 @@ and appends each site's output to `output/<site>/run.log`.
 | 01 | `fetch_inventory.py` | backlog (users, groups, extract tasks, jobs) | Tableau | |
 | 02 | `fetch_view_usage.py` | ready | REST snapshots (Server) / Admin Insights (Cloud) | `usage-snapshots/`, `view-usage.json`, `view-usage.csv`, `raw-ts-events-per-view.json` |
 | 02b | `import_traffic_to_views.py` | ready; the runner runs it when a new export is present | `traffic-to-views/*.csv` (manual export) | `traffic-usage.json`, `.csv`, `traffic-unmatched.csv` |
+| 02c | `fetch_subscriptions.py` | ready; Site Administrator | REST subscriptions, schedules, users, data alerts | `subscriptions.json`, `subscriptions.csv`, `data-alerts.csv` |
 | 03 | `fetch_report_lineage.py` | ready | Metadata API | `report-lineage-raw.json` |
 | 03b | `fetch_workbook_connections.py` | ready | REST connections | `workbook-connections.json` |
 | 04 | `fetch_workbooks.py` | ready | REST | `twbs/<luid>.twb`, `twb-fetch-results.json`, `twb-fetch-errors.log` (full error responses) |
@@ -155,15 +161,37 @@ and appends each site's output to `output/<site>/run.log`.
 
 ## Migration planning (steps 04, 05, 11, 12)
 
-### Population: nothing is filtered out
+### Population: only confirmed retirements are filtered out
 
 Every workbook is in the migration population. Retire candidates are **not** excluded
 from any count, ranking, cluster, wave, pipeline or gap figure: `retire_candidate` (per
 report in `reports.csv`, per workbook in `workbooks.csv`) and the retire counts in the
-summaries are information only. Retirement is a suggestion until the customer confirms it;
-filtering confirmed retirements is a capability to add explicitly when that happens.
-Usage still orders the priority ranking, so a workbook nobody opened ranks lower, but it
-keeps its path, wave and place in every count.
+summaries are information only. Usage still orders the priority ranking, so a workbook
+nobody opened ranks lower, but it keeps its path, wave and place in every count.
+
+The one exclusion is a **confirmed** retirement, listed by hand in
+`config/confirmed-retirements.csv` (git-ignored):
+
+| Column | Meaning |
+|---|---|
+| `workbook_luid` | Retire the whole workbook. Use this or `report_luid` on each row. |
+| `report_luid` | Retire one view (dashboard or sheet); the rest of the workbook stays. `view_luid` also works. |
+| `confirmed_by`, `confirmed_date` | Required: who confirmed and when. A row without both stops the step, so nothing leaves the population without a name and a date. |
+| `site`, `notes` | Optional, for the record. |
+
+Step 10 applies the list: `reports.csv` gains `retire_confirmed`, `retire_confirmed_by` and
+`retire_confirmed_date`, and the summary gains `retire / confirmed_retired` and
+`retire / in_scope_reports`. Steps 11 and 12 leave confirmed reports out; a workbook whose
+every report is confirmed drops out of the plan entirely. Across sites, step 10 writes:
+
+* `_server/in-scope-inventory.csv`: every report on every site except confirmed
+  retirements. This is the rationalized inventory.
+* `_server/retirements-applied.csv`: each line of the list with what it matched. A LUID
+  that matches nothing shows as `not found in the inventory` rather than doing nothing
+  silently.
+
+The list takes effect at the next step 10 (the weekly run does it). Nothing else, usage
+included, removes a report.
 
 ### Complexity (step 05)
 
@@ -411,6 +439,101 @@ owner conversations.
 
 `reports.csv` also gains an `owner_username` column.
 
+### Organization: who owns each report and source
+
+`scripts/org_rollup.py` attaches each owner's Director / VP and Team to every report and
+source, then rolls them up. The lookup itself stays manual (Outlook, up the chain to the
+first AD, Director or VP); the joins and rollups run with every weekly run.
+
+**The map** is `config/owner-org-map.csv`, one row per owner (copy
+`config/owner-org-map.example.csv`). It is git-ignored: it names people and their
+reporting lines.
+
+| Column | Meaning |
+|---|---|
+| `owner_email` | The owner as `reports.csv` has it (email; Tableau username when there is none). Matched case-insensitively. |
+| `director_vp` | First AD, Director or VP up the owner's chain. |
+| `team` | The owner's team. |
+| `lookup_date`, `notes` | Optional. |
+
+`Not Found` is an answer: write it when the owner does not resolve in Outlook. An owner
+missing from the map has not been looked up yet, and rolls up as `(not looked up)`, never
+as Not Found. The script stops (exit 2) if the map gives one owner two different
+assignments. Header names are matched loosely, so `Owner`, `Director / VP` and `Team` work.
+
+To start from an existing workbook-level file with owner, Director / VP and Team columns:
+
+```bash
+python scripts/org_rollup.py --seed-from "owners with org.csv"
+```
+
+That writes the map, one row per owner; owners with more than one assignment are left out
+and listed in `config/owner-org-map.conflicts.csv` to settle by hand.
+
+An optional `config/workbook-org-overrides.csv` (`workbook_luid`, `director_vp`, `team`)
+assigns a workbook to a different organization than its owner's.
+
+**Running it**: `run_sites.py` runs it after the sites whenever the map exists (it reads
+files only, no sign-in). On its own: `python scripts/org_rollup.py`.
+
+**Outputs** in `output/_server/` (they name people: keep them in the client environment):
+
+| File | Contents |
+|---|---|
+| `reports-by-org.csv` | Every report on every site with `site`, `director_vp`, `team`, `org_status` (mapped, not found, not looked up, override) and `possibly_snowflake` (a source host contains "snowflake"), then all the `reports.csv` columns. The combined detail worksheet. |
+| `org-workbooks.csv` | Per Director / VP and Team: owners, workbooks, reports, in use, retire candidates, `reports_other` (neither, mostly cover pages that use no data) and the retire candidate percentage of all reports. |
+| `org-sources.csv` | Per Director / VP and Team, counting only reports that use data: workbooks, reports, table references (one per report per table), distinct tables, distinct hosts, owners, `reports_on_snowflake` (reports with a Snowflake host) and `snowflake_tables` (distinct tables on a Snowflake host). |
+| `org-sources-detail.csv` | One row per Director / VP, Team, host, schema and table: workbooks, reports, owners by email, sites. Filter by host or table to see whom to talk to about a source. |
+| `owners-to-look-up.csv` | Owners not in the map, most active reports first, with blank `director_vp` and `team` to fill in and paste into the map. |
+
+Workbook counts differ between `org-workbooks.csv` and `org-sources.csv` because the
+second leaves out reports that use no data. Tables are matched as in `tables-all-sites.csv`
+(host lower case; schema and table without quotes or brackets, upper case). Retire
+candidates are counted everywhere: the percentage is for the owner conversations, not a filter.
+
+### Usage over time: `usage-trend-*.csv`
+
+`scripts/usage_trend.py` (run by `run_sites.py` after every run; files only) turns the usage
+the weekly runs keep into weekly opens per site and per workbook:
+
+* **Traffic to Views** (step 02b) gives opens by ISO week for about six months back from
+  each export. Keep old exports in `traffic-to-views/` and the history grows: overlapping
+  rows are de-duplicated on import. The import now stores weekly counts (format 4), so the
+  runner re-imports every site's existing export once.
+* **Weekly snapshots** (step 02) take over after the Traffic window: each pair of
+  consecutive snapshots gives the opens in between, credited to the week that holds the
+  middle of the interval. Intervals that start inside the Traffic window are skipped, so
+  nothing is counted twice; a counter that goes down (a republish) is skipped for that
+  interval.
+
+Writes to `output/_server/`:
+
+| File | Contents |
+|---|---|
+| `usage-trend-sites.csv` | Site × week: opens, workbooks opened, views opened, source, and whether the week is complete. |
+| `usage-trend-weekly.csv` | Workbook × week, weeks with opens only (blanks are zero): for pivots and charts. |
+| `usage-trend-workbooks.csv` | One row per workbook: opens in the last 4 complete weeks vs the 4 before, `change_pct` and a `trend` label (`rising`/`falling`: at least 25% and 3 opens; `steady`; `new`; `stopped`; `none`). |
+
+A partial week (the end of a Traffic export, or a snapshot interval under 6 days) is listed
+but left out of the 4-week comparison. Every workbook is listed, retire candidates
+included: the trend informs the owner conversations, it does not filter.
+
+### Run history: `_server/history/`
+
+`scripts/archive_rollups.py` runs last in every `run_sites.py` run and copies the rollups
+(`summary-rollup.csv`, the wide and stacked site summaries, `summary-sources.csv`, the step
+11 totals and all-sites files, the org and usage-trend rollups, `retirements-applied.csv`)
+into `_server/history/<YYYY-MM-DD>/`. A second run the same day replaces that day's copy.
+From all the dated folders it rebuilds:
+
+* `rollup-history.csv`: run date, section, metric, value (long, for pivots).
+* `rollup-history-wide.csv`: one row per metric, one column per run date, and the change
+  since the previous run.
+* `site-history.csv`: the same per site, from `summary-all-sites.csv`.
+
+To backfill rollups saved from earlier runs:
+`python scripts/archive_rollups.py --date 2026-12-11 --source-dir "<folder with that day's files>"`.
+
 ### Tables across sites, and the migration master list
 
 Step 10 also writes two lists of the tables used across every site's `tables.csv` (names
@@ -494,7 +617,7 @@ not decisions: a report becomes retired only after its owner confirms.
 |---|---|
 | `yes` | Not opened in the Traffic to Views window, nor in the snapshot window if there is one. Without Traffic to Views, not opened in a snapshot window of at least 28 days (`RETIRE_MIN_WINDOW_DAYS`). |
 | `review` | Not opened, but created inside the window, so too new to judge. |
-| `no` | Opened in either window. The reason says how often and where. |
+| `no` | Opened in either window, or emailed by Tableau on a schedule (see below). The reason says how often and where. |
 | `unknown` | Not enough windowed usage yet. |
 | `n/a` | No-datasource pages (cover, glossary); they migrate with their workbook. |
 
@@ -503,6 +626,34 @@ Views) or 2026-10-30..2026-11-10 (usage snapshots); pending owner confirmation",
 criteria travel with the flag. Annual reports (year-end, regulatory) can look unused in
 a six-month window: confirm with the `owner` before acting. `summary.csv` counts each
 value under the `retire` section.
+
+**Emailed reports (step 02c).** A report Tableau emails on a schedule can be read every
+week without anyone opening it, so usage alone would make it a retire candidate. Step 02c
+(`fetch_subscriptions.py`, Site Administrator) lists every subscription and data-driven
+alert on the site with its schedule, recipient and suspended flag. A subscription is
+**active** when Tableau has not suspended it (it suspends one after repeated failures,
+which is what happens when a recipient leaves) and its recipient is not Unlicensed.
+Frequency comes from the schedules API, which may need Server Administrator; when it is
+refused, from the schedule's name ("Weekday mornings" is daily), and the summary says which.
+
+Step 10 then adds to `reports.csv`:
+
+| Column | Meaning |
+|---|---|
+| `emailed` | `yes` (an active subscription or alert reaches the report), `inactive only` (only suspended or unlicensed ones), or blank. |
+| `email_subscriptions_active`, `email_subscriptions_inactive`, `email_alerts_active` | Counts. A subscription to a workbook reaches every report in it; one to a sheet reaches the dashboard holding it. |
+| `email_recipients` | Distinct active recipients. |
+| `email_frequency` | Most frequent active delivery: Hourly, Daily, Weekly, Monthly, Once or Unknown. |
+| `retire_candidate_before_email` | What usage alone said. |
+| `retire_reclassified_by_email` | `yes` when an active delivery turned a `yes` or `unknown` into `no`. |
+
+The change is rolled up, not silent: `summary.csv` gains an `email_delivery` section
+(reports and workbooks emailed, active, suspended and unlicensed subscriptions, recipients,
+alerts, reports by frequency) and `retire / reclassified_by_email`. `org-workbooks.csv` and
+`user_rollup.csv` gain `reports_emailed` (and the org file `reclassified_by_email`).
+`subscriptions.csv` and `data-alerts.csv` per site name recipients: keep them in the client
+environment. A delivery says the report is sent, not that it is read; owners can still
+retire an emailed report through `config/confirmed-retirements.csv`.
 
 ### Host names
 
@@ -655,6 +806,7 @@ scripts/
   lib/usage_queries.py         Admin Insights queries (Cloud only)
   check_connectivity.py        00
   fetch_view_usage.py / import_traffic_to_views.py      02 / 02b
+  fetch_subscriptions.py       02c (subscriptions and data alerts)
   fetch_report_lineage.py / fetch_workbook_connections.py   03 / 03b
   fetch_workbooks.py           04
   complexity.py                05
@@ -664,12 +816,19 @@ scripts/
   diagnose_lineage.py          groups unresolved lineage by pattern
   diagnose_tables.py           traces tables with no type, host or database to their connections
   compare_tables.py            tables used across sites vs a migration master list
+  org_rollup.py                reports and sources by Director / VP and Team, from config/owner-org-map.csv
+  usage_trend.py               weekly opens per site and workbook, from Traffic to Views and snapshots
+  archive_rollups.py           dated copies of the rollups and a history across runs
+  lib/retirements.py           reads config/confirmed-retirements.csv
   run_sites.py                 multi-site runner
+config/owner-org-map.csv       owner -> Director / VP and Team; git-ignored (example file is committed)
+config/confirmed-retirements.csv   owner-confirmed retirements; git-ignored
 vendor/tableau-to-sigma/       Sigma's gap scanner and converter helpers, unmodified (VENDORED.md)
 output/
   _server/sites.json           from step 00 --all-sites (Server Admin PATs only)
   <site>/                      one folder per site; git-ignored
   <site>/usage-snapshots/      weekly view-counter snapshots; the usage history, keep them
+  _server/history/<date>/      rollups as they stood after each run's date; keep them
 ```
 
 ## Provenance

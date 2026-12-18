@@ -30,10 +30,12 @@ its least-ready member, since a cluster moves together:
     1 in-snowflake, 2 warehouse-mapped (after its pipelines reach Snowflake),
     3 needs-mapping or needs-landing
 
-Population: EVERY workbook is in the migration population. Retire candidates are not
-filtered out of any count, ranking, cluster or wave until the customer confirms retirement
-and a filter is explicitly added; retire_candidate / retire_candidate_reports are
-information only. Usage still orders the ranking, so unused workbooks rank lower.
+Population: EVERY workbook is in the migration population except confirmed retirements.
+Retire candidates are not filtered out of any count, ranking, cluster or wave;
+retire_candidate / retire_candidate_reports are information only. Usage still orders the
+ranking, so unused workbooks rank lower. The one exclusion: reports listed in
+config/confirmed-retirements.csv (step 10 marks them retire_confirmed = yes) are left out;
+a workbook whose every report is confirmed drops out entirely.
 
 Pipeline priority: which warehouse tables to land in Snowflake first. Tables already in
 Snowflake count as landed. A workbook is unlocked once every table it reads is landed and
@@ -78,6 +80,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import build_report_inventory as inv  # noqa: E402
+from lib import retirements  # noqa: E402
 from lib.gap_categories import categorized_features  # noqa: E402
 from lib.hosts import normalize_host  # noqa: E402
 from lib.tableau_client import add_site_args, code_version, log, resolve_site_args  # noqa: E402
@@ -372,6 +375,13 @@ def main():
         sys.exit(f"missing {rpath}; run step 10 first")
     with open(rpath, encoding="utf-8") as fh:
         reports = list(csv.DictReader(fh))
+    # Confirmed retirements (applied by step 10 from config/confirmed-retirements.csv) are the
+    # one exclusion; retire candidates stay in.
+    n_before = len(reports)
+    retired_wbs = retirements.fully_retired_workbooks(reports)
+    reports = [r for r in reports if not retirements.is_confirmed(r)]
+    if n_before != len(reports):
+        log(f"Confirmed retirements excluded: {n_before - len(reports)} reports, {len(retired_wbs)} whole workbooks")
     pub_by_report = defaultdict(set)
     epath = dest / "edges_report_datasource.csv"
     if epath.exists():

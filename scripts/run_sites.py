@@ -20,10 +20,20 @@ The migration steps are skipped on a site where the PAT user is not Site Adminis
 (step 00 records the role): without it Tableau refuses most workbook downloads (403019),
 and such sites are outside the totals. --include-partial runs them anyway.
 
-Steps always run in pipeline order (00, 02, 02b, 03, 03b, 04, 05, 10, 11, 12), whatever
+Step 03b is added whenever 03 runs: 03 rewrites the lineage, and 03b fills in the sources
+it leaves unknown, so 03 on its own leaves reports with no source information.
+
+Step 02c (subscriptions and data alerts) needs Site Administrator to see every user's
+subscriptions, so like the migration steps it is skipped on sites below that role.
+
+Steps always run in pipeline order (00, 02, 02b, 02c, 03, 03b, 04, 05, 10, 11, 12), whatever
 order --steps lists them in. The default is the inventory (00-10), which is what a weekly
 usage run needs. --with-migration adds the migration-planning steps: step 04 downloads
 every workbook the first time (then only republished ones) and step 05 needs Node.js.
+
+After the sites, three cross-site scripts run (files only, no sign-in): org_rollup.py
+(when config/owner-org-map.csv exists), usage_trend.py, then archive_rollups.py, which keeps
+a dated copy of the rollups in output/_server/history/.
 
 Step 02b (import Traffic to Views) runs only when output/<site>/traffic-to-views/ has a
 CSV newer than the last import, or the last import predates the current format;
@@ -47,6 +57,7 @@ STEPS = {
     "00": "check_connectivity.py",
     "02": "fetch_view_usage.py",
     "02b": "import_traffic_to_views.py",
+    "02c": "fetch_subscriptions.py",
     "03": "fetch_report_lineage.py",
     "03b": "fetch_workbook_connections.py",
     "04": "fetch_workbooks.py",
@@ -55,7 +66,7 @@ STEPS = {
     "11": "workbook_priority.py",
     "12": "consolidation.py",
 }
-INVENTORY_STEPS = ["00", "02", "02b", "03", "03b", "10"]
+INVENTORY_STEPS = ["00", "02", "02b", "02c", "03", "03b", "10"]
 MIGRATION_STEPS = ["04", "05", "11", "12"]
 
 
@@ -142,6 +153,11 @@ def main():
         sys.exit(f"Unknown step(s): {', '.join(unknown)}")
     if args.with_migration:
         steps += MIGRATION_STEPS
+    if "03" in steps and "03b" not in steps:
+        # 03 rewrites the lineage; without 03b the REST connections that fill in sources the
+        # Metadata API leaves unknown are stale or missing, and reports show no-source-info.
+        steps.append("03b")
+        print("Note: added step 03b, which always runs with 03 (it fills in the sources 03 leaves unknown).")
     order = list(STEPS)
     steps = sorted(set(steps), key=order.index)
 
@@ -160,7 +176,7 @@ def main():
             logf.write(f"\n=== {datetime.now().isoformat(timespec='seconds')} steps {','.join(steps)} "
                        f"(tableau-assessment-py {code_version()})\n")
             for step in steps:
-                if step in MIGRATION_STEPS and not args.include_partial:
+                if (step in MIGRATION_STEPS or step == "02c") and not args.include_partial:
                     why = migration_skip_reason(out)
                     if why:
                         print(f"-- {step} skipped: {why}", flush=True)
@@ -200,6 +216,19 @@ def main():
                     break
         summary[folder] = results
 
+    # Cross-site steps after the sites. They read files on disk only (no sign-in), so they
+    # never touch the PAT. The archive goes last so it captures everything above.
+    post = {}
+    if any(s in steps for s in ("02", "02b", "10", "11", "12")):
+        jobs = []
+        if (REPO_ROOT / "config" / "owner-org-map.csv").exists():
+            jobs.append(("organization rollup", "org_rollup.py"))
+        jobs += [("usage trend", "usage_trend.py"), ("rollup archive", "archive_rollups.py")]
+        for label, script in jobs:
+            print(f"\n######## {label} ########", flush=True)
+            rc = subprocess.run([sys.executable, "-X", "utf8", str(HERE / script)]).returncode
+            post[label] = "ok" if rc == 0 else f"exit {rc}"
+
     print("\n======== summary ========")
     for folder, results in summary.items():
         role = ""
@@ -218,10 +247,13 @@ def main():
             except ValueError:
                 pass
         print(f"  {folder:<24} {role:<34} " + "  ".join(f"{k}:{v}" for k, v in results.items()))
+    for label, status in post.items():
+        print(f"  {label:<24} {'':<34} {status}")
     if stopped:
         print("\nStopped signing in after 2 consecutive failures to protect the PAT. "
               "Run `python scripts/check_connectivity.py --all-sites --roles-only` to see which sites refuse it.")
-    sys.exit(1 if any(v not in ("ok", "skip") for r in summary.values() for v in r.values()) else 0)
+    failed = any(v not in ("ok", "skip") for r in summary.values() for v in r.values())
+    sys.exit(1 if failed or any(v != "ok" for v in post.values()) else 0)
 
 
 def traffic_import_skip_reason(out):
@@ -236,7 +268,7 @@ def traffic_import_skip_reason(out):
         fmt = json.loads(done.read_text(encoding="utf-8")).get("window", {}).get("format", 1)
     except ValueError:
         return None
-    if fmt < 3:  # imported by older code: re-import (format 3 records the export's full window)
+    if fmt < 4:  # imported by older code: re-import (format 4 adds weekly counts for the usage trend)
         return None
     if max(p.stat().st_mtime for p in csvs) > done.stat().st_mtime:
         return None

@@ -44,6 +44,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from lib import retirements  # noqa: E402
 from lib.hosts import normalize_host  # noqa: E402
 from lib.tableau_client import add_site_args, cfg, code_version, resolve_site_args  # noqa: E402
 
@@ -279,6 +280,58 @@ def traffic_cols(traffic, luids, window, window_weeks, present):
             "traffic_active_weeks": n_weeks,
             "traffic_active_week_pct": round(100 * n_weeks / window_weeks) if window_weeks else None,
             "traffic_top_users": top}
+
+
+FREQ_ORDER = ["Hourly", "Daily", "Weekly", "Monthly", "Once", "Unknown"]
+
+
+def apply_email_delivery(reports, doc):
+    """Attach subscriptions and data alerts (subscriptions.json, step 02c) to reports.
+
+    A subscription to a view reaches that report (or the dashboard holding that sheet); one
+    to a workbook reaches every report in it. Active = not suspended and the recipient is not
+    Unlicensed. A report Tableau actively emails is in use: a retire candidate (yes or
+    unknown) becomes 'no', and retire_reclassified_by_email = yes keeps the change visible."""
+    by_view, by_wb = defaultdict(list), defaultdict(list)
+    for sub in doc.get("subscriptions") or []:
+        item = {"kind": "subscription", "active": bool(sub.get("active")), "frequency": sub.get("frequency"),
+                "recipients": [sub.get("recipient")] if sub.get("active") else []}
+        ctype = (sub.get("content_type") or "").lower()
+        if ctype == "workbook":
+            by_wb[(sub.get("content_id") or "").lower()].append(item)
+        else:
+            by_view[(sub.get("content_id") or "").lower()].append(item)
+    for a in doc.get("alerts") or []:
+        rec = [x["recipient"] for x in a.get("recipients") or []
+               if (x.get("recipient_site_role") or "").lower() != "unlicensed"]
+        by_view[(a.get("view_id") or "").lower()].append({
+            "kind": "alert", "active": not a.get("suspended") and bool(rec),
+            "frequency": a.get("frequency"), "recipients": rec if not a.get("suspended") else []})
+    for r in reports:
+        luids = [r.get("report_luid") or ""] + list(r.get("_member_luids") or [])
+        items = [i for l in luids if l for i in by_view.get(l.lower(), [])]
+        items += by_wb.get((r.get("workbook_luid") or "").lower(), [])
+        act = [i for i in items if i["active"]]
+        recips = {x for i in act for x in i["recipients"] if x}
+        freqs = [i["frequency"] if i["frequency"] in FREQ_ORDER else "Unknown" for i in act]
+        freq = min(freqs, key=FREQ_ORDER.index) if freqs else ""
+        r["emailed"] = "yes" if act else ("inactive only" if items else "")
+        r["email_subscriptions_active"] = sum(i["kind"] == "subscription" for i in act)
+        r["email_subscriptions_inactive"] = sum(i["kind"] == "subscription" and not i["active"] for i in items)
+        r["email_alerts_active"] = sum(i["kind"] == "alert" for i in act)
+        r["email_recipients"] = len(recips)
+        r["email_frequency"] = freq
+        r["retire_candidate_before_email"] = r.get("retire_candidate")
+        r["retire_reclassified_by_email"] = ""
+        if act and r.get("retire_candidate") in ("yes", "unknown"):
+            r["retire_reclassified_by_email"] = "yes"
+            r["retire_candidate"] = "no"
+            r["retire_reason"] = (f"emailed {freq.lower() if freq != 'Unknown' else 'on a schedule'} to "
+                                  f"{len(recips)} recipient(s) by Tableau subscription or alert; usage alone: "
+                                  f"{r.get('retire_reason')}")
+        elif items and not act and r.get("retire_candidate") == "yes":
+            r["retire_reason"] = (f"{r.get('retire_reason')}; its subscriptions are suspended or go to "
+                                  "unlicensed recipients")
 
 
 def retire_assessment(r, traffic_window, traffic_start, snap_window, snap_days, min_days):
@@ -609,6 +662,7 @@ def main():
                 "view_lifetime_views": usage.get("lifetime_views"), "view_lifetime_avg_per_30d": usage.get("lifetime_avg_views_per_30d", usage.get("views_per_30d")),
                 "view_created_at": usage.get("created_at"), "view_counter_reset": usage.get("counter_reset"),
                 "usage_member_views": len(member_recs) if vu else None,
+                "_member_luids": member_luids,
                 **traffic_cols(traffic, [luid] + member_luids, traffic_window, traffic_weeks, bool(tu)),
             })
 
@@ -677,8 +731,22 @@ def main():
         r["retire_candidate"], r["retire_reason"] = retire_assessment(
             r, traffic_window, traffic_start, snap_window, snap_days, int(min_days) if min_days.is_integer() else min_days)
 
+    # ---- emailed on a schedule (step 02c): an active subscription or data alert counts as use
+    subs_doc = load_json(out_dir, "subscriptions.json")
+    if subs_doc:
+        apply_email_delivery(reports, subs_doc)
+
+    # ---- confirmed retirements (config/confirmed-retirements.csv): the only thing that takes a
+    # report out of the in-scope inventory and steps 11-12. Candidates above are never filtered.
+    conf = retirements.load()
+    for r in reports:
+        rec = retirements.match(conf, r)
+        r["retire_confirmed"] = "yes" if rec else ""
+        r["retire_confirmed_by"] = rec["confirmed_by"] if rec else ""
+        r["retire_confirmed_date"] = rec["confirmed_date"] if rec else ""
+
     # ---- columns that cannot have values for this deployment are left out
-    drop = set()
+    drop = {"_member_luids"}
     if usage_source == "rest-snapshots":
         drop |= set(CLOUD_ONLY_COLS)
     elif usage_source == "admin-insights":
@@ -778,6 +846,10 @@ def main():
     for k in LINEAGE_STATUS_HELP:
         if counts.get(k):
             log(f"  lineage_status {k:<20} {counts[k]:>6}  {LINEAGE_STATUS_HELP[k]}")
+    n_conf = sum(r.get("retire_confirmed") == "yes" for r in reports)
+    if n_conf:
+        log(f"confirmed retirements applied: {n_conf} reports leave the in-scope inventory "
+            "(config/confirmed-retirements.csv)")
     rc = Counter(r.get("retire_candidate") for r in reports)
     log(f"retire candidates (pending owner confirmation): {rc.get('yes', 0)}; review (new): {rc.get('review', 0)}; "
         f"keep: {rc.get('no', 0)}; unknown: {rc.get('unknown', 0)}; n/a (no-datasource pages): {rc.get('n/a', 0)}")
@@ -876,12 +948,45 @@ def write_summary(out_dir, dest, reports, unpublished, datasources, custom_sql, 
         add("usage_traffic", "reports_accessed", len(hit), "reports opened in the window")
         add("usage_traffic", "data_bearing_not_accessed", sum(1 for r in data if not (r.get("traffic_accesses") or 0)),
             "data-bearing reports with no opens in the traffic window")
+    subs_doc = load_json(out_dir, "subscriptions.json")
+    if subs_doc:
+        subs = subs_doc.get("subscriptions") or []
+        act = [x for x in subs if x.get("active")]
+        em = [r for r in reports if r.get("emailed") == "yes"]
+        src = "schedules API" if subs_doc.get("schedule_source") == "api" else "schedule names"
+        add("email_delivery", "reports_emailed", len(em), "reports Tableau emails on a schedule (active "
+            "subscription or data alert)")
+        add("email_delivery", "workbooks_emailed", len({r.get("workbook_luid") for r in em}),
+            "workbooks with at least one emailed report")
+        add("email_delivery", "active_subscriptions", len(act),
+            f"not suspended, recipient licensed; frequency from {src}")
+        add("email_delivery", "suspended_subscriptions", sum(1 for x in subs if x.get("suspended")),
+            "suspended by Tableau after repeated failures; not delivering")
+        add("email_delivery", "subscriptions_to_unlicensed", sum(1 for x in subs if not x.get("suspended")
+                                                                  and not x.get("active")),
+            "recipient is Unlicensed; not delivering")
+        add("email_delivery", "active_recipients", len({x.get("recipient") for x in act}),
+            "distinct recipients of active subscriptions (per site; summed across sites)")
+        add("email_delivery", "active_data_alerts", sum(1 for a in subs_doc.get("alerts") or []
+                                                         if not a.get("suspended") and a.get("active_recipients")),
+            "data-driven alerts with a licensed recipient")
+        for fq in FREQ_ORDER:
+            n = sum(1 for r in em if r.get("email_frequency") == fq)
+            if n:
+                add("email_delivery", f"reports_emailed_{fq.lower()}", n, f"most frequent delivery: {fq.lower()}")
     rc = Counter(r.get("retire_candidate") for r in reports)
+    if subs_doc:
+        add("retire", "reclassified_by_email", sum(1 for r in reports if r.get("retire_reclassified_by_email") == "yes"),
+            "would be retire candidates on usage alone; counted as in use because Tableau emails them")
     add("retire", "candidates_to_retire", rc.get("yes", 0), "retire_candidate = yes; pending owner confirmation")
     add("retire", "review", rc.get("review", 0), "created inside the usage window; too new to judge")
     add("retire", "keep", rc.get("no", 0), "opened in a usage window")
     add("retire", "unknown", rc.get("unknown", 0), "not enough windowed usage to judge")
     add("retire", "not_applicable", rc.get("n/a", 0), "no-datasource pages")
+    n_conf = sum(r.get("retire_confirmed") == "yes" for r in reports)
+    add("retire", "confirmed_retired", n_conf,
+        "confirmed in config/confirmed-retirements.csv; out of the in-scope inventory and steps 11-12")
+    add("retire", "in_scope_reports", len(reports) - n_conf, "all reports minus confirmed retirements")
     if raw.get("errors"):
         add("site", "fetch_errors", ", ".join(raw["errors"]), "see report-lineage-raw.json")
 
@@ -896,7 +1001,7 @@ def write_summary(out_dir, dest, reports, unpublished, datasources, custom_sql, 
 
 SUMMARY_COLS = ["site", "section", "metric", "value", "description"]
 SECTION_ORDER = ["site", "inventory", "datasources", "lineage", "source_types", "source_hosts",
-                 "usage_snapshots", "usage_traffic", "retire", "workbooks", "pipelines", "gaps", "consolidation"]
+                 "usage_snapshots", "usage_traffic", "email_delivery", "retire", "workbooks", "pipelines", "gaps", "consolidation"]
 LATER_SECTIONS = {"workbooks", "pipelines", "gaps", "consolidation"}
 
 
@@ -1009,6 +1114,7 @@ def rebuild_cross_site(out_dir):
                 wr.writerow([kind, k[1], totals[k]] + [val.get((k[0], k[1], s), "") for s in in_total])
     n_tables = write_tables_all_sites(root, server)
     n_owners = write_user_rollup(root, server)
+    write_in_scope(root, server)
     log(f"Summary: {out_dir / 'report-inventory' / 'summary.csv'}; rollup across {len(in_total)} site(s): {server / 'summary-rollup.csv'} "
         f"(source types and hosts: summary-sources.csv; {n_tables} distinct host + schema + table: "
         f"tables-all-sites.csv, grouped by name: tables-all-sites-grouped-hosts.csv; "
@@ -1080,16 +1186,18 @@ def write_user_rollup(root, server):
                 owner = (r.get("owner") or "").strip() or "(unknown)"
                 a = agg.setdefault((owner.lower(), site), {
                     "owner": owner, "usernames": set(), "workbooks": set(), "reports": 0,
-                    "in_use": 0, "retire": 0, "projects": set()})
+                    "in_use": 0, "retire": 0, "emailed": 0, "projects": set()})
                 a["usernames"].add(r.get("owner_username") or "")
                 a["workbooks"].add(r.get("workbook_luid") or r.get("workbook") or "")
                 a["projects"].add(r.get("project") or "")
                 a["reports"] += 1
                 a["in_use"] += r.get("retire_candidate") in ("no", "review")
                 a["retire"] += r.get("retire_candidate") == "yes"
+                a["emailed"] += r.get("emailed") == "yes"
     rows = [{"owner": a["owner"], "site": site, "workbook_count": len(a["workbooks"]),
              "report_count": a["reports"], "owner_username": "; ".join(sorted(u for u in a["usernames"] if u)),
              "reports_in_use": a["in_use"], "retire_candidate_reports": a["retire"],
+             "reports_emailed": a["emailed"],
              "projects": "; ".join(sorted(x for x in a["projects"] if x))[:500],
              "site_access": access.get(site, {}).get("access", "")}
             for (_, site), a in agg.items()]
@@ -1100,6 +1208,52 @@ def write_user_rollup(root, server):
             w.writeheader()
             w.writerows(rows)
     return len(rows)
+
+
+def write_in_scope(root, server):
+    """output/_server/in-scope-inventory.csv: every report on every site except confirmed
+    retirements (the rationalized inventory), and retirements-applied.csv: each line of
+    config/confirmed-retirements.csv with what it matched, so a typo'd LUID shows up as
+    'not found' instead of silently doing nothing."""
+    conf = retirements.load()
+    matched = {}
+    cols, kept = ["site"], []
+    for p in sorted(root.glob("*/report-inventory/reports.csv")):
+        site = p.parent.parent.name
+        if site.startswith("_"):
+            continue
+        with open(p, encoding="utf-8") as fh:
+            rd = csv.DictReader(fh)
+            cols += [c for c in rd.fieldnames or [] if c not in cols]
+            for r in rd:
+                rec = retirements.match(conf, r)
+                if rec:
+                    m = matched.setdefault(rec["line"], {"reports": 0, "sites": set(), "workbooks": set()})
+                    m["reports"] += 1
+                    m["sites"].add(site)
+                    m["workbooks"].add(r.get("workbook") or "")
+                else:
+                    kept.append({"site": site, **r})
+    with open(server / "in-scope-inventory.csv", "w", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, fieldnames=cols, lineterminator="\n", extrasaction="ignore")
+        w.writeheader()
+        w.writerows(kept)
+    if conf["rows"]:
+        with open(server / "retirements-applied.csv", "w", newline="", encoding="utf-8") as fh:
+            w = csv.writer(fh, lineterminator="\n")
+            w.writerow(["line", "workbook_luid", "report_luid", "confirmed_by", "confirmed_date", "status",
+                        "reports_retired", "workbooks", "sites", "notes"])
+            for c in conf["rows"]:
+                m = matched.get(c["line"])
+                w.writerow([c["line"], c["workbook_luid"], c["report_luid"], c["confirmed_by"], c["confirmed_date"],
+                            "applied" if m else "not found in the inventory", m["reports"] if m else 0,
+                            "; ".join(sorted(m["workbooks"])) if m else "", "; ".join(sorted(m["sites"])) if m else "",
+                            c["notes"]])
+        missing = sum(1 for c in conf["rows"] if c["line"] not in matched)
+        if missing:
+            log(f"WARNING: {missing} confirmed retirement(s) match nothing in the inventory; see "
+                f"{server / 'retirements-applied.csv'}")
+    return len(kept)
 
 
 def norm_name(v):

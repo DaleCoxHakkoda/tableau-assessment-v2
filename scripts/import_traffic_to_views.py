@@ -24,7 +24,7 @@ content had users, which is worth knowing even though it is gone.
 
 Writes to output/<site>/:
   traffic-usage.json / .csv   per view LUID: accesses, distinct users, first/last access,
-                              active weeks, monthly counts, top users
+                              active weeks, monthly and weekly counts, top users
   traffic-unmatched.csv       views in the export with no current match
 build_report_inventory.py (step 10) joins traffic-usage.json into reports.csv as traffic_* columns.
 """
@@ -231,7 +231,7 @@ def main():
             "Pass --from/--to if the export covered a different range.")
     span_weeks = max(1, -(-((end - start).days + 1) // 7))
     per_view = defaultdict(lambda: {"accesses": 0, "users": Counter(), "labels": {}, "weeks": set(),
-                                    "months": Counter(), "first": None, "last": None, "how": None})
+                                    "months": Counter(), "week_counts": Counter(), "first": None, "last": None, "how": None})
     unmatched = Counter()
     for luid, how, t, ukey, ulabel, cnt, ukey_view in events:
         if not luid:
@@ -244,6 +244,7 @@ def main():
             v["users"][ukey] += cnt
             v["labels"][ukey] = ulabel
         v["weeks"].add(t.strftime("%G-W%V"))
+        v["week_counts"][t.strftime("%G-W%V")] += cnt
         v["months"][t.strftime("%Y-%m")] += cnt
         v["first"] = t if v["first"] is None or t < v["first"] else v["first"]
         v["last"] = t if v["last"] is None or t > v["last"] else v["last"]
@@ -261,9 +262,10 @@ def main():
             "days_since_last_access": (today - v["last"]).days,
             "active_weeks": len(v["weeks"]), "active_week_pct": round(100 * len(v["weeks"]) / span_weeks),
             "months": dict(sorted(v["months"].items())),
+            "week_counts": dict(sorted(v["week_counts"].items())),
             "top_users": "; ".join(f"{v['labels'].get(k, k)} ({n})" for k, n in top),
         }
-    meta = {"format": 3, "first_event": first_ev.date().isoformat(), "last_event": last_ev.date().isoformat(), "imported_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "site": site_folder(site),
+    meta = {"format": 4, "first_event": first_ev.date().isoformat(), "last_event": last_ev.date().isoformat(), "imported_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "site": site_folder(site),
             "files": [f.name for f in files], "window_start": start.date().isoformat(),
             "window_end": end.date().isoformat(), "window_days": (end - start).days + 1,
             "window_weeks": span_weeks, "events": sum(e[5] for e in events),

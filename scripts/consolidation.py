@@ -50,6 +50,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import build_report_inventory as inv  # noqa: E402
+from lib import retirements  # noqa: E402
 from lib.tableau_client import add_site_args, code_version, log, resolve_site_args  # noqa: E402
 
 CONSOLIDATE_MIN_FIELD = 0.70
@@ -446,6 +447,14 @@ def main():
 
     profiles = {}
     todo = [(l, i) for l, i in fetched.items() if not i.get("error") and (out / "twbs" / f"{l}.twb").exists()]
+    # Workbooks whose every report is a confirmed retirement are out of the population.
+    rpath = dest / "reports.csv"
+    if rpath.exists():
+        with open(rpath, encoding="utf-8") as fh:
+            retired = retirements.fully_retired_workbooks(csv.DictReader(fh))
+        if retired:
+            todo = [(l, i) for l, i in todo if l not in retired]
+            log(f"Confirmed retirements: {len(retired)} workbooks left out of consolidation")
     for n, (luid, info) in enumerate(todo, 1):
         try:
             profiles[luid] = build_profile(luid, info.get("name"), out / "twbs" / f"{luid}.twb")
